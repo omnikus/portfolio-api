@@ -1,0 +1,27 @@
+name: promote-to-prod
+
+on:
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: "Image tah that is alaready running in stagging"
+                required: true
+
+jobs:
+    promote:
+        runs-on: ubuntu-latest
+        environment: production
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                repository: ${{ github.repository_owner }}/portfolio-gitops
+                token: ${{ secrets.GITHUB_TOKEN }}
+            - name: Bump prod image tag
+              run: yq -i '.image.tag = "${{ inputs.tag }}"' envs/prod/values.yaml
+            - uses: peter-evans/create-pull-request@v7
+              with:
+                token: ${{ secrets.GITHUB_TOKEN }}
+                branch: promote-prod-${{ inputs.tag }}
+                title: "prod: portfolio-api ${{ inputs.tag }}"
+                commit-message: "prod: portfolio-api ${{ inputs.tag }}"
+                body: "Promoted from stagging after approval."

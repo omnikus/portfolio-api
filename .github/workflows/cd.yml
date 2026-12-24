@@ -1,0 +1,102 @@
+name: cd
+
+on:
+    push:
+        branches: [main]
+    workflow_dispatch:
+
+        
+permissions:
+    contents: read
+    packages: write
+    id-token: write
+
+env:
+    IMAGE: ghcr.io/${{ github.repository_owner }}/example-ledger-api
+
+jobs:
+    build-test-publish:
+        runs-on: ubuntu-latest
+        outputs:
+            tag: ${{ steps.vars.outputs.tag }}
+        steps:
+            - uses: actions/checkout@v7
+
+            - id: vars
+              run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            
+            - name: Ruff and pytest python code
+              uses: actions/setup-python@v7
+              with:
+                python-version: "3.13"
+                cache: pip
+                cache-dependency-path: requirements-dev.txt
+            - run: pip install -r requirements-dev.txt
+            - run: ruff check .
+            - run: pytest -q
+
+            - uses: docker/setup-buildx-action@v4
+            - name: Build image
+              uses: docker/build-push-action@v7
+              with:
+                context: .
+                load: true
+                push: false
+                tags: ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+                build-args: APP_VERSION=${{ steps.vars.outputs.tag }}
+                cache-from: type=gha
+                cache-to: type=gha,mode=max
+            
+            # Create temp cluster insied ci
+            - uses: helm/kind-action@v1.15.1
+              with:
+                cluster_name: ci
+            - name: Deploy to kind and run e2e
+              run: |
+                kind load docker-image "${IMAGE}:${{ steps.vars.outputs.tag }}" --name ci
+                helm upgrade --install portfolio-ledger-api charts/ \
+                  --namespace ledger --create-namespace \
+                  --set image.repository="${IMAGE}" \
+                  --set image.tag="${{ steps.vars.outputs.tag }}" \
+                  --wait --timeout 120s
+                kubectl -n ledger port-forward svc/portfolio-ledger-api 8080:80 &
+                sleep 5
+                BASE_URL=http://localhost:8080 bash tests/e2e/smoke.sh
+
+
+            # Publish image only after test passed
+            - uses: docker/login-action@v3
+              with:
+                registry: ghcr.io
+                username: ${{ github.actor }}
+                password: ${{ secrets.GITHUB_TOKEN }}
+            - id: push
+              uses: docker/build-push-action@v7
+              with:
+                context: .
+                push: true
+                tags: ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+                build-args: APP_VERSION=${{ steps.vars.outputs.tag }}
+                cache-from: type=gha
+            - uses: sigstore/cosign-installer@v3.9.1
+            - name: Sign image by digest
+              run: cosign sign --yes "${IMAGE}@${{ steps.push.outputs.digest }}"
+    
+    update-staging:
+        needs: build-test-publish
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                repository: ${{ github.repository_owner }}/portfolio-gitops
+                token: ${{ secrets.GITOPS_TOKEN }}
+            - name: Bump staging image tag
+              run: |
+                yq -i '.image.tag = "${{ needs.build-test-publish.outputs.tag }}"' envs/staging/values.yaml
+            - uses: peter-evans/create-pull-request@v7
+              with:
+                token: ${{ secrets.GITOPS_TOKEN }}
+                branch: bump-staging-${{ needs.build-test-publish.outputs.tag }}
+                title: "staging: protfolio-api ${{ needs.build-test-publish.outputs.tag }}"
+                commit-message: "staging: portfolio-api ${{ needs.build-test-publish.outputs.tag }}"
+                body: "Automated image bump from ${{ github.repository }}@${{ github.sha }}."

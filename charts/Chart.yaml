@@ -1,0 +1,6 @@
+apiVersion: v2
+name: portfolio-ledger-api
+description: Helm chart for the ledget api demo service
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
